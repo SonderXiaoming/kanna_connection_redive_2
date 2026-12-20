@@ -8,10 +8,9 @@ from hoshino.util import pic2b64
 from nonebot import MessageSegment
 
 from ..database.dal import pcr_sqla, Account
-from ..login import query, run_group
 from .base import best_route
 from .get_img import general_img
-from .model import ArenaPool, PrioritizedQueryItem, ArenaItem, arena_manager
+from .model import ArenaPool, arena_manager
 from ..setting import ClientSetting
 from ..util.decorator import check_account_qqid
 
@@ -57,21 +56,18 @@ async def jjc_monitor(bot: HoshinoBot, ev: CQEvent, account: Account, qq_id: int
     await bot.send(ev, f"正在登录账号，请耐心等待，当前监控玩家为{account.name}")
 
     try:
-        arena = arena_manager.generate_arena(qq_id, ev.group_id if is_group else None)
-        client = await query(account)
-        await arena.init(client, ev.group_id, ev.self_id, account.platform)
-    except Exception as e:
-        # print(traceback.format_exc())
-        await bot.send(ev, str(e))
+        arena, _ = await arena_pool.start_monitor(
+            account, ev.group_id, ev.self_id, shared=is_group
+        )
+    except Exception:
+        await bot.send(ev, "启动竞技场监控失败，请检查绑定账号后重试。")
         return
 
-    run_group[ev.group_id] = ev.self_id
     loop_num = arena.loop_num
     await bot.send(
         ev,
         f"开始监控中, 可以发送【{'#' if is_group else ''}取消竞技场监控】或者顶号退出\n#监控编号HN100{loop_num}",
     )
-    await arena_pool.add_task(PrioritizedQueryItem(data=ArenaItem(arena, loop_num)))
 
 
 @sv.on_fullmatch("竞技场状态")
@@ -138,16 +134,16 @@ async def query_jjc_id(bot: HoshinoBot, ev: CQEvent):
 @sv.on_fullmatch("取消竞技场监控", "#取消竞技场监控")
 async def delete_jjc(bot: HoshinoBot, ev: CQEvent):
     is_group = "#" in ev.raw_message
-    if not (
-        arena := arena_manager.get_arena(ev.user_id, ev.group_id if is_group else None)
-    ):
-        await bot.send(ev, "未曾开过竞技场监控")
-        return
-    if ev.user_id == arena.user_id or priv.check_priv(ev, priv.ADMIN):
-        arena.loop_num += 1
-        arena_manager.delete_arena(ev.user_id, ev.group_id if is_group else None)
-    else:
+    try:
+        if is_group:
+            owner_id = None if priv.check_priv(ev, priv.ADMIN) else ev.user_id
+            stopped = await arena_pool.stop_shared_monitor(ev.group_id, owner_id)
+        else:
+            stopped = await arena_pool.stop_monitor(ev.user_id)
+    except PermissionError:
         await bot.send(ev, "你不是监控人或者管理")
+        return
+    await bot.send(ev, "竞技场监控已关闭" if stopped else "没有运行中的竞技场监控")
 
 
 @sv.on_prefix("#竞技场排行榜", "#公主竞技场排行榜")

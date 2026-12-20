@@ -24,7 +24,6 @@ from ..clanbattle import (
     clanbattle_pool,
     notice_update_time,
 )
-from ..clanbattle.model import ClanBattle, ClanbattleItem, PrioritizedQueryItem
 from ..util.auto_boss import clan_boss_info
 from ..clanbattle.base import clanbattle_report, cuidao
 from ..database.dal import CookieCache, SLDao, pcr_sqla
@@ -52,6 +51,8 @@ from nonebot import logger, on_startup
 from nonebot import get_bot
 from hoshino import get_self_ids
 from hoshino.config import SUPERUSERS
+from ...multicq_send import cache as multicq_cache
+from .bot_access import BotAccess
 
 from sse_starlette.sse import EventSourceResponse
 
@@ -74,7 +75,13 @@ ROLE_NAMES = {
 }
 QQ_ROLE_LEVELS = {"member": ROLE_EMPLOYEE, "admin": ROLE_FOREMAN, "administrator": ROLE_FOREMAN, "owner": ROLE_MANAGER}
 NOTIFICATION_EVENT_TYPES = {"notice", "report", "monitor", "arena", "role", "account", "system"}
-bot_group_cache: Tuple[float, List[dict]] = (0.0, [])
+bot_access = BotAccess(
+    get_bot,
+    get_self_ids,
+    multicq_cache,
+    logger,
+    monitor_bot=lambda group_id: getattr(clanbattle_info.get(group_id), "bot_id", None),
+)
 game_action_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
@@ -99,52 +106,35 @@ def role_name(level: int) -> str:
     return ROLE_NAMES[ROLE_EMPLOYEE]
 
 
-async def connected_bot_groups(force: bool = False) -> List[dict]:
-    global bot_group_cache
-    now = time.time()
-    if not force and now - bot_group_cache[0] < 30:
-        return list(bot_group_cache[1])
-    groups: Dict[int, dict] = {}
-    try:
-        bot = get_bot()
-        for self_id in get_self_ids():
-            try:
-                for group in await bot.get_group_list(self_id=self_id):
-                    group_id = int(group["group_id"])
-                    groups[group_id] = {
-                        **group,
-                        "group_id": group_id,
-                        "self_id": int(self_id),
-                    }
-            except Exception:
-                continue
-    except Exception:
-        pass
-    if groups or force:
-        bot_group_cache = (now, list(groups.values()))
-    return list(groups.values())
+async def connected_group(group_id: int, details: bool = False) -> Optional[dict]:
+    group = await bot_access.group(group_id)
+    if group and details:
+        info = await bot_access.read(
+            "get_group_info", self_id=group["self_id"], group_id=group_id, no_cache=True
+        )
+        return {**(info or {}), **group}
+    return group
 
 
-async def connected_group(group_id: int) -> Optional[dict]:
-    return next(
-        (group for group in await connected_bot_groups() if group["group_id"] == group_id),
-        None,
-    )
-
-
-async def bot_member_info(group_id: int, user_id: int) -> Optional[dict]:
-    group = await connected_group(group_id)
+async def bot_member_info(group_id: int, user_id: int, group=None) -> Optional[dict]:
+    group = group or await connected_group(group_id)
     if not group:
         return None
     try:
-        return await get_bot().get_group_member_info(
-            self_id=group["self_id"], group_id=group_id, user_id=user_id
+        return await bot_access.read(
+            "get_group_member_info",
+            self_id=group["self_id"],
+            group_id=group_id,
+            user_id=user_id,
+            no_cache=True,
         )
     except Exception:
         return None
 
 
-async def effective_group_role(group_id: int, user_id: int) -> Tuple[int, Optional[object], Optional[dict]]:
+async def effective_group_role(
+    group_id: int, user_id: int
+) -> Tuple[int, Optional[object], Optional[dict]]:
     local_member = await pcr_sqla.get_clan_member(group_id, user_id)
     if is_hoshino_superuser(user_id):
         # Superusers do not need a per-group QQ member lookup. Apart from being
@@ -152,8 +142,9 @@ async def effective_group_role(group_id: int, user_id: int) -> Tuple[int, Option
         # group made the group selector increasingly slow as the bot joined more
         # groups.
         return ROLE_CHAIRMAN, local_member, None
-    if await connected_group(group_id):
-        live_member = await bot_member_info(group_id, user_id)
+    group = await connected_group(group_id)
+    if group:
+        live_member = await bot_member_info(group_id, user_id, group)
         if not live_member:
             return 0, local_member, None
         live_level = QQ_ROLE_LEVELS.get(live_member.get("role", ""), ROLE_EMPLOYEE)
@@ -163,10 +154,8 @@ async def effective_group_role(group_id: int, user_id: int) -> Tuple[int, Option
             else ROLE_EMPLOYEE
         )
         return max(live_level, delegated_level), local_member, live_member
-    if local_member and (local_member.priority or 0) >= ROLE_MANAGER:
-        return ROLE_MANAGER, local_member, None
-    if local_member and (local_member.priority or 0) >= ROLE_FOREMAN:
-        return ROLE_FOREMAN, local_member, None
+    # A missing route is not proof that an old QQ admin role is still valid.
+    # Keep local read access, but require live verification for elevated actions.
     return (ROLE_EMPLOYEE if local_member else 0), local_member, None
 
 
@@ -270,22 +259,39 @@ from ..jjckiller.model import set_arena_web_notifier
 set_arena_web_notifier(publish_arena_web_notification)
 
 
-async def live_group_members(group_id: int) -> Tuple[List[dict], Optional[dict]]:
-    group = await connected_group(group_id)
+async def live_group_members(
+    group_id: int, force: bool = False
+) -> Tuple[List[dict], Optional[dict]]:
+    group = await connected_group(group_id, details=True)
     if not group:
         return [], None
     try:
-        members = await get_bot().get_group_member_list(
-            self_id=group["self_id"], group_id=group_id
+        members = await bot_access.read(
+            "get_group_member_list",
+            force=force,
+            self_id=group["self_id"],
+            group_id=group_id,
+            no_cache=True,
         )
-        return list(members), group
+        if members is None and force:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "机器人成员查询失败，请稍后重试"
+            )
+        return list(members or []), group
+    except HTTPException:
+        raise
     except Exception:
+        if force:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "机器人成员查询失败，请稍后重试"
+            )
         return [], group
 
 
 async def group_display_name(group_id: int) -> str:
-    if group := await connected_group(group_id):
-        return group.get("group_name") or "环奈连结"
+    group = await connected_group(group_id, details=True)
+    if group and group.get("group_name"):
+        return group["group_name"]
     members = await pcr_sqla.get_group_member(group_id)
     return members[0].group_name if members else "环奈连结"
 
@@ -777,8 +783,10 @@ async def user_info(token: CookieCache = Depends(verify_cookie)):
         ]
     else:
         clan_info = []
-        for group in groups:
-            level, _, _ = await effective_group_role(group.group_id, user_id)
+        identities = await asyncio.gather(
+            *(effective_group_role(group.group_id, user_id) for group in groups)
+        )
+        for group, (level, _, _) in zip(groups, identities):
             if level < ROLE_EMPLOYEE:
                 continue
             clan_info.append(
@@ -1143,34 +1151,24 @@ async def start_arena_monitor(
     _: bool = Depends(require_game_login_confirmation),
 ):
     from ..jjckiller import arena_pool as jjc_pool
-    from ..jjckiller.model import ArenaItem, PrioritizedQueryItem as ArenaQueryItem, arena_manager
+    from ..jjckiller.model import ArenaPlatformConflict
 
     user_id = int(token.user_id)
     account = await owned_game_account(user_id, form.platform)
-    current = arena_manager.get_owned_arena(user_id)
-    if current:
-        if current.platform == form.platform:
-            return {"message": "竞技场监控已在运行", "loop_num": current.loop_num}
-        raise HTTPException(status.HTTP_409_CONFLICT, "请先停止当前服务器的竞技场监控")
     async with game_action_locks[user_id]:
         try:
-            client = await query(account)
-            arena = arena_manager.generate_arena(user_id)
-            await arena.init(
-                client,
-                0,
-                0,
-                account.platform,
-                account.name or "",
-                account.viewer_id or 0,
+            arena, started = await bot_access.on_bot_loop(
+                lambda: jjc_pool.start_monitor(account, replace=False), timeout=60
             )
-            loop_num = arena.loop_num
-            await jjc_pool.add_task(
-                ArenaQueryItem(data=ArenaItem(arena, loop_num))
-            )
+        except ArenaPlatformConflict as error:
+            raise HTTPException(status.HTTP_409_CONFLICT, "请先停止当前服务器的竞技场监控") from error
         except Exception as error:
-            logger.error(traceback.format_exc())
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"竞技场监控启动失败：{error}")
+            logger.warning(f"竞技场{user_id}启动失败：{type(error).__name__}")
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "竞技场监控启动失败，请检查绑定账号后重试。"
+            ) from error
+    if not started:
+        return {"message": "竞技场监控已在运行", "loop_num": arena.loop_num}
     await publish_user_notification(
         user_id,
         "arena",
@@ -1178,27 +1176,26 @@ async def start_arena_monitor(
         f"{account.name or account.viewer_id} 的普通竞技场与公主竞技场已开始监控",
         "/arena",
     )
-    return {"message": "竞技场监控已启动", "loop_num": loop_num}
+    return {"message": "竞技场监控已启动", "loop_num": arena.loop_num}
 
 
 @api_app.post("/arena/monitor/stop")
 async def stop_arena_monitor(
     platform: int = 0, token: CookieCache = Depends(verify_cookie)
 ):
-    from ..jjckiller.model import arena_manager
+    from ..jjckiller import arena_pool as jjc_pool
 
     user_id = int(token.user_id)
-    arena = arena_manager.get_owned_arena(user_id, platform)
-    if not arena:
+    stopped = await bot_access.on_bot_loop(
+        lambda: jjc_pool.stop_monitor(user_id, platform), timeout=60
+    )
+    if not stopped:
         raise HTTPException(status.HTTP_409_CONFLICT, "当前没有运行中的竞技场监控")
-    arena.loop_num += 1
-    arena.loop_check = 0
-    arena_manager.delete_arena(user_id)
     await publish_user_notification(
         user_id,
         "arena",
         "竞技场监控已停止",
-        f"{arena.account_name or arena.viewer_id or '当前账号'} 的竞技场监控已停止",
+        f"{stopped.account_name or stopped.viewer_id or '当前账号'} 的竞技场监控已停止",
         "/arena",
     )
     return {"message": "竞技场监控已停止"}
@@ -1648,18 +1645,26 @@ async def accessible_groups(
     offset = (page - 1) * page_size
     page_ids = ordered_ids[offset : offset + page_size]
     live_groups = {
-        group["group_id"]: group for group in await connected_bot_groups()
+        group["group_id"]: group
+        for group in await asyncio.gather(
+            *(connected_group(gid, details=True) for gid in page_ids)
+        )
+        if group
     }
 
     response = []
     for group_id in page_ids:
         level = role_levels.get(group_id, ROLE_EMPLOYEE)
-        source = live_groups.get(group_id) or local_groups.get(group_id, {})
+        source = {**local_groups.get(group_id, {}), **live_groups.get(group_id, {})}
         response.append(
             GroupSummary(
                 group_id=group_id,
                 group_name=source.get("group_name") or "环奈连结",
-                member_count=int(source.get("member_count") or local_groups.get(group_id, {}).get("member_count") or 0),
+                member_count=int(
+                    source.get("member_count")
+                    or local_groups.get(group_id, {}).get("member_count")
+                    or 0
+                ),
                 role=role_name(level),
                 role_level=level,
                 bot_online=group_id in live_groups,
@@ -1675,9 +1680,7 @@ async def accessible_groups(
 
 
 @api_app.get("/groups/{group_id}/management")
-async def clan_management(
-    group_id: int, token: CookieCache = Depends(verify_cookie)
-):
+async def clan_management(group_id: int, token: CookieCache = Depends(verify_cookie)):
     operator_level, _, _ = await require_group_role(group_id, token)
     live_members, live_group = await live_group_members(group_id)
     local_members = {
@@ -1714,7 +1717,9 @@ async def clan_management(
         member_id = int(member["user_id"])
         local = local_members.get(member_id)
         qq_level = QQ_ROLE_LEVELS.get(member.get("role", "member"), ROLE_EMPLOYEE)
-        delegated = bool(local and (local.priority or 0) >= ROLE_FOREMAN and qq_level < ROLE_FOREMAN)
+        delegated = bool(
+            local and (local.priority or 0) >= ROLE_FOREMAN and qq_level < ROLE_FOREMAN
+        )
         if is_hoshino_superuser(member_id):
             member_level = ROLE_CHAIRMAN
         else:
@@ -1723,7 +1728,9 @@ async def clan_management(
                 ROLE_FOREMAN if delegated else ROLE_EMPLOYEE,
             )
         account = accounts_by_user.get(member_id, [None])[0]
-        record = record_summary.get(account.viewer_id if account else 0, {"dao": 0, "last": 0})
+        record = record_summary.get(
+            account.viewer_id if account else 0, {"dao": 0, "last": 0}
+        )
         member_rows.append(
             ClanMemberInfo(
                 user_id=member_id,
@@ -1743,7 +1750,10 @@ async def clan_management(
             )
         )
     member_rows.sort(key=lambda item: (item.role_level, item.dao_count), reverse=True)
-    group_name = (live_group or {}).get("group_name") or await group_display_name(group_id)
+    group_name = (live_group or {}).get("group_name") or next(
+        (member.group_name for member in local_members.values() if member.group_name),
+        "环奈连结",
+    )
     return ClanManagementResponse(
         group=GroupSummary(
             group_id=group_id,
@@ -1760,16 +1770,18 @@ async def clan_management(
 
 
 @api_app.post("/groups/{group_id}/members/sync")
-async def sync_clan_members(
-    group_id: int, token: CookieCache = Depends(verify_cookie)
-):
+async def sync_clan_members(group_id: int, token: CookieCache = Depends(verify_cookie)):
     await require_group_role(group_id, token, ROLE_MANAGER)
-    members, group = await live_group_members(group_id)
+    members, group = await live_group_members(group_id, force=True)
     if not group:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
     local_members = {
         member.user_id: member for member in await pcr_sqla.get_group_member(group_id)
     }
+    group_name = group.get("group_name") or next(
+        (member.group_name for member in local_members.values() if member.group_name),
+        "环奈连结",
+    )
     for member in members:
         user_id = int(member["user_id"])
         existing = local_members.get(user_id)
@@ -1788,7 +1800,7 @@ async def sync_clan_members(
             group_id,
             user_id,
             stored_level,
-            group.get("group_name") or "环奈连结",
+            group_name,
         )
     return {"message": f"已同步 {len(members)} 名群成员"}
 
@@ -1831,9 +1843,7 @@ async def update_clan_member_role(
 
 
 @api_app.get("/groups/{group_id}/operations")
-async def clan_operations(
-    group_id: int, token: CookieCache = Depends(verify_cookie)
-):
+async def clan_operations(group_id: int, token: CookieCache = Depends(verify_cookie)):
     user_id = int(token.user_id)
     level, _, _ = await require_group_role(group_id, token)
     local_members = await pcr_sqla.get_group_member(group_id)
@@ -1842,7 +1852,11 @@ async def clan_operations(
     )
     usable_accounts = []
     for account in accounts:
-        if account.user_id == user_id or level >= ROLE_CHAIRMAN or (account.allow_others or 0) >= 1:
+        if (
+            account.user_id == user_id
+            or level >= ROLE_CHAIRMAN
+            or (account.allow_others or 0) >= 1
+        ):
             usable_accounts.append(
                 OperationAccountInfo(
                     user_id=account.user_id,
@@ -1854,9 +1868,12 @@ async def clan_operations(
                 )
             )
     current = clanbattle_info.get(group_id)
-    analytics = await build_clan_analytics(group_id)
-    names = {member.pcrid: member.name for member in analytics.members}
     kpis = await pcr_sqla.get_kpis(group_id)
+    # The operations panel only needs KPI names, not full boss/trend/team analytics.
+    names = {
+        record.pcrid: record.name
+        for record in (await pcr_sqla.get_all_records(group_id) if kpis else [])
+    }
     return ClanOperationsResponse(
         role=role_name(level),
         role_level=level,
@@ -1881,7 +1898,9 @@ async def clan_operations(
             )
             for kpi in kpis
         ],
-        subscribe_count=len(await pcr_sqla.get_notice(NoticeType.subscribe.value, group_id)),
+        subscribe_count=len(
+            await pcr_sqla.get_notice(NoticeType.subscribe.value, group_id)
+        ),
         apply_count=len(await pcr_sqla.get_notice(NoticeType.apply.value, group_id)),
         tree_count=len(await pcr_sqla.get_notice(NoticeType.tree.value, group_id)),
     ).dict()
@@ -1907,24 +1926,23 @@ async def start_clan_monitor(
     )
     if not account:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "没有找到指定PCR账号")
-    if account_owner != operator_id and level < ROLE_CHAIRMAN and (account.allow_others or 0) < 1:
+    if (
+        account_owner != operator_id
+        and level < ROLE_CHAIRMAN
+        and (account.allow_others or 0) < 1
+    ):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "该账号不允许工头触发")
     group = await connected_group(group_id)
     if not group:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
-    current = clanbattle_info.setdefault(group_id, ClanBattle(group_id))
     try:
-        await current.init(await query(account), account_owner, group["self_id"])
-    except Exception:
-        try:
-            await current.init(await query(account, True), account_owner, group["self_id"])
-        except Exception as error:
-            logger.error(traceback.format_exc())
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"监控启动失败：{error}")
-    loop_num = current.loop_num
-    await clanbattle_pool.add_task(
-        PrioritizedQueryItem(data=ClanbattleItem(current, loop_num))
-    )
+        loop_num = await bot_access.on_bot_loop(
+            lambda: clanbattle_pool.start_monitor(group_id, account, group["self_id"]),
+            timeout=120,
+        )
+    except Exception as error:
+        logger.warning(f"会战群{group_id}启动失败：{type(error).__name__}")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "监控启动失败，请检查绑定账号后重试。") from error
     group_name = await group_display_name(group_id)
     await publish_group_notification(
         group_id,
@@ -1942,16 +1960,13 @@ async def start_clan_monitor(
 
 
 @api_app.post("/groups/{group_id}/monitor/stop")
-async def stop_clan_monitor(
-    group_id: int, token: CookieCache = Depends(verify_cookie)
-):
+async def stop_clan_monitor(group_id: int, token: CookieCache = Depends(verify_cookie)):
     operator_id = int(token.user_id)
     await require_group_role(group_id, token, ROLE_FOREMAN)
-    current = clanbattle_info.get(group_id)
-    if not current or not current.loop_check:
+    if not await bot_access.on_bot_loop(
+        lambda: clanbattle_pool.stop_monitor(group_id), timeout=120
+    ):
         raise HTTPException(status.HTTP_409_CONFLICT, "当前没有运行中的监控")
-    current.loop_num += 1
-    current.loop_check = 0
     group_name = await group_display_name(group_id)
     await publish_group_notification(
         group_id,
@@ -2418,6 +2433,7 @@ app = api_app
 
 @on_startup
 async def kanna_web():
+    bot_access.bind_loop(asyncio.get_running_loop())
     web = threading.Thread(
         target=uvicorn.run,
         kwargs={

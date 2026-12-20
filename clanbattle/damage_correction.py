@@ -21,11 +21,9 @@ class DamageCorrectionTracker:
         self.previous_bosses = {}
         self.previous_valid = False
         self.events = OrderedDict()
-        self.pending_caps = {}
 
     def reset(self, top):
         self.events.clear()
-        self.pending_caps.clear()
         for history in top.damage_history or []:
             self.events[history_identity(history)] = (history_key(history), None)
         self._snapshot(top)
@@ -108,19 +106,6 @@ class DamageCorrectionTracker:
                 cap = None
             self.events[identity] = (history_key(history), cap)
 
-        # A battle log has no history_id. Match by player, lap, boss and second,
-        # and decline correction if that tuple identifies multiple attacks.
-        counts = {}
-        for key, cap in self.events.values():
-            counts[key] = counts.get(key, 0) + 1
-        for history in new:
-            key, cap = self.events[history_identity(history)]
-            if cap is not None and counts[key] == 1:
-                self.pending_caps[key] = cap
-        for key in list(self.pending_caps):
-            if counts.get(key) != 1:
-                del self.pending_caps[key]
-
         self._snapshot(top)
         # Keep at most a day's history; leave room for delayed detailed reports.
         newest = max((h.create_time for h in histories), default=0)
@@ -133,19 +118,6 @@ class DamageCorrectionTracker:
         matches = [cap for event_key, cap in self.events.values() if event_key == key]
         return matches[0] if len(matches) == 1 else None
 
-    def invalidate_keys(self, keys):
-        for identity, (key, cap) in list(self.events.items()):
-            if key in keys:
-                self.events[identity] = (key, None)
-        for key in keys:
-            self.pending_caps.pop(key, None)
-
     def history_damage(self, history):
         cap = self.cap_for(history_key(history))
         return min(history.damage, cap) if cap is not None else history.damage
-
-    def record_damage(self, record):
-        key = (record.target_viewer_id, record.lap_num,
-               record.order_num, record.battle_end_time)
-        cap = self.cap_for(key)
-        return min(record.total_damage, cap) if cap is not None else record.total_damage

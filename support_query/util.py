@@ -482,8 +482,8 @@ async def change_support_unit(
 @functools.lru_cache(maxsize=128)
 def read_knight_exp_rank(target_value: int) -> int:
     df = pd.read_csv(FilePath.data.value / "rank_exp.csv")
-    exp_values = df.iloc[:, 0].values  # 第一列是经验值
-    rank_values = df.iloc[:, 1].values  # 第二列是等级
+    rank_values = df.iloc[:, 0].values  # 第一列是等级
+    exp_values = df.iloc[:, 1].values  # 第二列是经验值
 
     # 找到所有满足条件的索引
     valid_indices = exp_values <= target_value

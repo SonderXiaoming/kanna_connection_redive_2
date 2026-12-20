@@ -70,7 +70,8 @@ async def callPcrdLocal(
 ) -> list:
     data = general_data(_def, page, region, sort)
     async with semaphore:
-        async with httpx.AsyncClient(proxies=proxies, timeout=5) as client:
+        options = {"proxies": proxies} if proxies else {}
+        async with httpx.AsyncClient(timeout=5, **options) as client:
             try:
                 res = await client.post(
                     "https://api.pcrdfans.com/x/v1/search",

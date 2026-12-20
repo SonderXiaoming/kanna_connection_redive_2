@@ -8,7 +8,6 @@ from os.path import exists
 from random import random
 from typing import List, Tuple, Union
 
-import nonebot
 from hoshino.modules.priconne import chara
 from loguru import logger
 
@@ -26,23 +25,15 @@ all_seq = {
 
 
 buffer_path = str(JJCSetting.buff_path.value / "buffer.json")
-buffer = load_config(buffer_path)
+buffer = load_config(buffer_path) or {}
 best_atk_records_path = str(JJCSetting.buff_path.value / "best_atk_records.json")
-
-
-@nonebot.on_startup
-async def update_record_start():
-    global best_atk_records
-    if not exists(best_atk_records_path):
-        update_record()
-    with open(best_atk_records_path, "r", encoding="utf-8") as fp:
-        best_atk_records = json.load(fp)
+best_atk_records = load_config(best_atk_records_path) or []
 
 
 def update_record():
     buffer_region_cnt = [{}, {}, {}, {}, {}]  # 全服=1 b服=2 台服=3 日服=4
-    tot_file_cnt = len(os.listdir(buffer_path))
-    for filename in os.listdir(buffer_path):  # 我为什么不用buffer.json 我是猪鼻
+    tot_file_cnt = len(os.listdir(JJCSetting.buff_path.value))
+    for filename in os.listdir(JJCSetting.buff_path.value):  # 我为什么不用buffer.json 我是猪鼻
         if len(filename) != 26:
             continue
 
@@ -80,27 +71,22 @@ def update_record():
 
 
 async def find_approximate_team(id_list: List[int], region: int = 1):
-    if len(id_list) == 4:
-        id_list.append(1000)
-    logger.info(f"查询近似解：{sorted(id_list)}")
+    short_ids = [uid // 100 if uid > 100000 else uid for uid in id_list]
     result = []
-    for buffer_id_str in buffer:  # "100110021018105211222"
-        if len(buffer_id_str) != 21:
+    for key in buffer:
+        if len(key) not in (21, 31) or not key.isdigit() or key[-1] not in ("1", "2"):
             continue
-        if buffer_id_str[-1] not in ["1", "2"]:
-            continue
-        # [1001, 1002, 1018, 1052, 1122]
-        if len(set(id_str2list(buffer_id_str)) & set(id_list)) >= 4:
-            pa = str(JJCSetting.buff_path.value / f"{buffer_id_str}.json")
-            if exists(pa):
-                result += load_config(pa)
-    if len(result) < 200 and 1000 in id_list:
-        logger.info("近似解较少，尝试直接查询")
+        if len(key) == 21:
+            cached = id_str2list(key[:-1])
+        else:
+            cached = [int(key[i : i + 6]) // 100 for i in range(0, 30, 6)]
+        if len(set(cached).intersection(short_ids)) >= 4:
+            result += load_config(str(JJCSetting.buff_path.value / f"{key}.json"))
+    if len(result) < 200 and len(id_list) == 4:
         with contextlib.suppress(Exception):
-            resp = await callPcrd(id_list[:-1], 1, region, 1)
-            result += resp
+            result += await callPcrd(id_list, 1, region, 1) or []
     logger.info(f"共有{len(result)}条记录")
-    render = result2render(result, "approximation", id_list)[:200]
+    render = result2render(result, "approximation", short_ids)[:200]
     return list(sorted(render, key=lambda x: x.get("val", -100), reverse=True))[:10]
 
 
@@ -133,10 +119,11 @@ def result2render(result: dict, team_type="normal", id_list=None):
         duplicated.add(fingerprint)
         # atk up down val: 都一样
         # team_type: approximation要手动算 nomal直接贴
+        label = team_type
         if team_type == "approximation":
             with contextlib.suppress(Exception):
                 entry_id_list = [c["id"] // 100 for c in entry["def"]]
-                team_type = f"approximation {list((set(id_list) - set(entry_id_list)))[0]} {list((set(entry_id_list) - set(id_list)))[0]}"
+                label = f"approximation {list((set(id_list) - set(entry_id_list)))[0]} {list((set(entry_id_list) - set(id_list)))[0]}"
 
         render.append(
             {
@@ -147,7 +134,7 @@ def result2render(result: dict, team_type="normal", id_list=None):
                 "up": entry["up"],
                 "down": entry["down"],
                 "val": caculateVal(entry),
-                "team_type": team_type,
+                "team_type": label,
                 "comment": entry["comment"],
             }
         )
@@ -164,6 +151,7 @@ def caculateVal(record) -> float:
 
 
 async def do_query(id_list: List[int], region: int = 1) -> Union[str, List[dict]]:
+    JJCSetting.buff_path.value.mkdir(parents=True, exist_ok=True)
     if len(id_list) < 4:
         return ["lossunit"]
     if len(id_list) == 4:
@@ -219,11 +207,12 @@ async def do_query(id_list: List[int], region: int = 1) -> Union[str, List[dict]
         logger.info("    结果较少，查询近似解")
         # 裁剪去重
         approximate_result = await find_approximate_team(id_list, region)
-        for result1 in render:
-            for i, result2 in enumerate(approximate_result):
-                if result1["atk"] == result2["atk"]:
-                    approximate_result.pop(i)
-        render += approximate_result
+        seen = {tuple(unit.id for unit in row["atk"]) for row in render}
+        for row in approximate_result:
+            ids = tuple(unit.id for unit in row["atk"])
+            if ids not in seen:
+                render.append(row)
+                seen.add(ids)
 
     if not result:
         remove_buffer(key)

@@ -11,7 +11,6 @@ from sqlmodel import SQLModel, func
 from ..basedata import FilePath, NoticeType
 from .models import (
     Account,
-    BattleEntryState,
     ArenaSetting,
     ClanBattleKPI,
     ClanBattleMember,
@@ -38,16 +37,6 @@ def pcr_date(timeStamp: int) -> datetime:
 
 
 class SQALA:
-    async def get_battle_entries(self, group_id):
-        async with self.async_session() as session:
-            row = await session.get(BattleEntryState, group_id)
-            return row.state if row else ''
-
-    async def save_battle_entries(self, group_id, state):
-        async with self.async_session() as session:
-            async with session.begin():
-                await session.merge(BattleEntryState(group_id=group_id, state=state))
-
     def __init__(self, url: str):
         self.url = f"sqlite+aiosqlite:///{url}"
         self.engine = create_async_engine(
@@ -96,6 +85,16 @@ class SQALA:
             for column, statement in migrations.items():
                 if column not in columns:
                     await conn.execute(text(statement))
+
+            # create_all skips existing tables, including newly declared indexes.
+            # Upgrade existing local SQLite databases as well as new installs.
+            for model in (Account, RecordDao, NoticeCache, ClanBattleMember):
+                for index in model.__table__.indexes:
+                    await conn.run_sync(
+                        lambda connection, index=index: index.create(
+                            connection, checkfirst=True
+                        )
+                    )
 
     # 账号部分
     async def query_account(self, user_id: int) -> List[Account]:
@@ -206,36 +205,32 @@ class SQALA:
                 await session.merge(account)
 
     # 会战部分
-    async def add_record(self, dao_list: List[RecordDao]):
-        async with self.async_session() as session:
-            async with session.begin():
-                session.add_all(dao_list)
-
-    async def correct_kill_damage(self, group_id: int, caps: dict):
-        async with self.async_session() as session:
-            async with session.begin():
-                for (pcrid, lap, boss, timestamp), cap in caps.items():
+    async def add_record(self, dao_list: List[RecordDao], kills: dict):
+        """Save this poll's attacks and cap confirmed kills in one transaction."""
+        async with self.async_session() as session, session.begin():
+            session.add_all(dao_list)
+            # 同秒结算时，普通刀先扣血。优先使用连续快照中的剩余血量。
+            await session.flush()
+            for row in dao_list:
+                key = (row.pcrid, row.lap, row.boss, row.time)
+                if key not in kills:
+                    continue
+                row.flag = 1
+                remaining, max_hp = kills[key]
+                if remaining is None and max_hp:
+                    start = pcr_date(row.time) - timedelta(days=5)
                     result = await session.execute(
-                        select(RecordDao).where(
-                            RecordDao.group_id == group_id,
-                            RecordDao.pcrid == pcrid,
-                            RecordDao.lap == lap,
-                            RecordDao.boss == boss,
-                            RecordDao.time == timestamp,
+                        select(func.sum(RecordDao.damage)).where(
+                            RecordDao.group_id == row.group_id,
+                            RecordDao.lap == row.lap,
+                            RecordDao.boss == row.boss,
+                            RecordDao.time.between(int(start.timestamp()), row.time),
+                            RecordDao.id != row.id,
                         )
                     )
-                    records = result.scalars().all()
-                    if len(records) == 1 and records[0].damage > cap:
-                        records[0].damage = cap
-
-    async def get_record_keys_at(self, group_id: int, timestamp: int) -> set:
-        async with self.async_session() as session:
-            result = await session.execute(
-                select(RecordDao.pcrid, RecordDao.lap, RecordDao.boss, RecordDao.time).where(
-                    RecordDao.group_id == group_id, RecordDao.time == timestamp
-                )
-            )
-            return {tuple(row) for row in result.all()}
+                    remaining = max_hp - (result.scalar() or 0)
+                if remaining is not None and 0 < remaining <= row.damage:
+                    row.damage = remaining
 
     async def get_history(self, id: int, group_id: int) -> RecordDao:
         async with self.async_session() as session:

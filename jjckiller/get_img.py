@@ -38,33 +38,27 @@ async def render_atk_def_teams(
     defence_name: str,
     defence_rank: int,
     border_pix: int = 30,
+    *,
+    note: str = "",
 ) -> Image.Image:
     """
     entries = [ {'atk': [int], 'up': int, 'down': int } ]
     """
-    if not entries:
-        entries = [
-            {"atk": [chara.fromid(id) for id in defence],
-             "team_type": "defence"}
-            for defence in defences
-        ]
-    else:
-        entries = (
-            [
-                {"atk": [chara.fromid(id) for id in defence],
-                 "team_type": "defence"}
-                for defence in defences
-            ]
-            + [{}]
-            + entries
-        )
+    defence_rows = [
+        {"atk": [chara.fromid(uid) for uid in team], "team_type": "defence"}
+        for team in defences
+    ]
+    entries = defence_rows + ([{}] + entries if entries else [])
     n = len(entries)
     icon_size = 64
     small_icon_size = 32
     # im = Image.new('RGBA', (5 * icon_size + 242, n * (icon_size + border_pix) - border_pix), (255, 255, 255, 255))
-    im = await generate_canvas(n + len(defences) + 1)
+    im = await generate_canvas(n + 1)
     # font = ImageFont.truetype(str(working_dir / 'resources' / 'wqy.ttf'), 14)
     draw = ImageDraw.Draw(im)
+
+    if note:
+        draw.text((border_pix, border_pix + len(defences) * 69 + 15), note, (0, 0, 0, 255), font)
 
     for i, e in enumerate(entries):
         if len(e) == 0:
@@ -72,12 +66,12 @@ async def render_atk_def_teams(
         y1 = (i * (icon_size + 5)) + border_pix
         y2 = y1 + icon_size
 
+        if e == "placeholder":
+            draw.text((border_pix, y1 + 22), "暂无对应解法", (0, 0, 0, 255), font)
+            continue
         if e == "lossunit":
             e = {"atk": [chara.fromid(1701)
                          for _ in range(5)], "team_type": "any"}
-        elif e == "placeholder":
-            e = {"atk": [chara.fromid(1000)
-                         for _ in range(5)], "team_type": "youshu"}
         # e此时只能是dict了
         for j, c in enumerate(e["atk"]):
             x1 = (j * icon_size) + border_pix
@@ -166,6 +160,8 @@ async def render_atk_def_teams(
         elif e["team_type"] == "any":
             draw.text((x1 + 22, y1 + 22), "不足四人随便打", (0, 0, 0, 255), font)
         elif e["team_type"] == "defence":
+            if not e["atk"]:
+                draw.text((border_pix, y1 + 22), "阵容未知", (0, 0, 0, 255), font)
             draw.text(
                 (x1 + 22, y1 + 22), f"防守方：{defence_name}", (0, 0, 0, 255), font
             )

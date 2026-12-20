@@ -2,6 +2,7 @@ from typing import Optional
 from sqlmodel import Field, SQLModel
 import time
 
+from sqlalchemy import Index
 from sqlalchemy.orm import registry
 
 # 防止多个sqlmodel冲突
@@ -12,7 +13,7 @@ class DataBase(SQLModel, registry=registry()):
 
 
 class Account(DataBase, table=True):
-    __table_args__ = {"keep_existing": True}
+    __table_args__ = (Index("ix_account_user_id", "user_id"), {"keep_existing": True})
     id: Optional[int] = Field(default=None, primary_key=True, title="序号")
     user_id: int = Field(title="玩家QQ")
     platform: int = Field(title="服务器编号")
@@ -68,7 +69,10 @@ class RefreshAccount(DataBase, table=True):
 
 
 class RecordDao(DataBase, table=True):
-    __table_args__ = {"keep_existing": True}
+    __table_args__ = (
+        Index("ix_recorddao_group_time", "group_id", "time"),
+        {"keep_existing": True},
+    )
     id: Optional[int] = Field(default=None, primary_key=True, title="序号")
     group_id: int = Field(title="所属群")
     battle_log_id: int = Field(title="出刀编号")
@@ -114,7 +118,10 @@ class RecordDao(DataBase, table=True):
 
 
 class NoticeCache(DataBase, table=True):
-    __table_args__ = {"keep_existing": True}
+    __table_args__ = (
+        Index("ix_noticecache_group_type_time", "group_id", "notice_type", "time"),
+        {"keep_existing": True},
+    )
     id: Optional[int] = Field(default=None, primary_key=True, title="序号")
     group_id: int = Field(title="所属群")
     notice_type: int = Field(title="通知类型")
@@ -208,7 +215,10 @@ class SupportUnit(DataBase, table=True):
 
 
 class ClanBattleMember(DataBase, table=True):
-    __table_args__ = {"keep_existing": True}
+    __table_args__ = (
+        Index("ix_clanbattlemember_user_id", "user_id"),
+        {"keep_existing": True},
+    )
     group_id: int = Field(primary_key=True, title="所属群")
     user_id: int = Field(primary_key=True, title="玩家QQ")
     group_name: str = Field(title="群名称", default="环奈连结")
@@ -238,12 +248,6 @@ class GrandDefenceCache(DataBase, table=True):
     row: int = Field(primary_key=True, title="防守位置")
     user_id: int = Field(primary_key=True, title="玩家QQ")
     vs_time: int = Field(default=0, title="更新时间")
-
-
-class BattleEntryState(DataBase, table=True):
-    __table_args__ = {"keep_existing": True}
-    group_id: int = Field(primary_key=True)
-    state: str = Field(default='')
 
 
 class CookieCache(DataBase, table=True):

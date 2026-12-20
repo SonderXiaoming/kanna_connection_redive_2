@@ -273,7 +273,7 @@ async def manual_captch(challenge: str, gt: str, user_id: str, qqid: int) -> dic
 
 
 async def get_access_key(bili_account: str, bili_pwd: str, qq_id: int) -> Tuple[str]:
-    logger.info(f"logging in with acc={bili_account}, pwd={bili_pwd}")
+    logger.info("正在获取游戏登录凭证")
     try:
         return await try_login(bili_account, bili_pwd)
     except NeedCaptchError:

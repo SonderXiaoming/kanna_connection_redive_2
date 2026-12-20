@@ -14,7 +14,7 @@ async def check_client(client: BaseClient) -> LoadIndexResponse:
         try:
             return await client.load_index()
         except NeedReLoginError:
-            raise
+            return None
         except Exception:
             pass
     return None
